@@ -1,4 +1,4 @@
-import { isChinese, t } from "./i18n.js";
+import { editionLanguage, t } from "./i18n.js";
 
 const DB_NAME = "workout-tracker";
 const STORE = "tracker";
@@ -12,7 +12,7 @@ export class StaleStateError extends Error {
 
 export function openDatabase() {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(isChinese() ? DB_NAME + "-zh-CN" : DB_NAME, 1);
+    const request = indexedDB.open(editionLanguage() === "zh-CN" ? DB_NAME + "-zh-CN" : DB_NAME, 1);
     request.onupgradeneeded = () => request.result.createObjectStore(STORE);
     request.onsuccess = () => {
       request.result.onversionchange = () => request.result.close();

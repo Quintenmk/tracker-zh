@@ -124,7 +124,7 @@ export function summarizeProgress(state, today = localDate()) {
     const number = session.number;
     const target = session.snapshot.variables.find(variable => variable.id === "run-speed")?.value;
     const actual = intervalSpeed(session);
-    runs.push({ date, number, target: measured(target) ? target : null, actual });
+    if (session.snapshot.run.mode !== "none") runs.push({ date, number, target: measured(target) ? target : null, actual });
     const entries = new Map(session.actual.exercises.map(entry => [entry.exerciseId, entry]));
     for (const plan of session.snapshot.exercises) {
       const row = exerciseObservation(session, plan, entries.get(plan.id));

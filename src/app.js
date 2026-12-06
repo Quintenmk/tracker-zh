@@ -3,16 +3,20 @@ import { openDatabase, readState, StaleStateError, writeState } from "./db.js";
 import {
   acceptSuggestion, baselineRunSpeed, createState, declineSuggestion, evaluateClosedWeeks,
   finishSession, listSuggestions, recordBaselineTest, recordTestAttempts, SCORE_STANDARD, setVariable,
-  pauseSession, resumeSession, settlePain, startSession, trainingSchedule
+  pauseSession, removePausedSession, resumeSession, settlePain, startSession, trainingSchedule
 } from "./model.js";
+import { DEFAULT_PROGRAM_ID, getProgramSettings, selectedProgram } from "./programs.js";
+import { closePrograms, renderPrograms } from "./program-ui.js";
 import { renderLogger } from "./logger.js";
 import { formatClaude, formatHistory, historyHeadings } from "./format.js";
 import { renderProgress } from "./progress.js";
-import { decodeBackup, editSession, encodeBackup, replaceState, resetState } from "./records.js";
+import {
+  decodeBackup, editSession, encodeBackup, encodeWorkoutTransfer, importWorkoutTransfer, replaceState, resetState
+} from "./records.js";
 import { primeTimerAudio, stopWatchingTimer, watchTimer } from "./timer.js";
 import { renderHistoricalEditor, renderHistorySets } from "./history.js";
 import { renderInformation } from "./info.js";
-import { isChinese, t } from "./i18n.js";
+import { activeLanguage, editionLanguage, isChinese, t } from "./i18n.js";
 import { term } from "./terms.js";
 
 const main = document.querySelector("#app");
@@ -22,6 +26,8 @@ const offlineState = document.querySelector("#offline-state");
 const updateNotice = document.querySelector("#update-notice");
 const actionStatus = document.querySelector("#action-status");
 const days = [["Push", 6], ["Pull", 5], ["Legs", 6]];
+const watchMode = new URLSearchParams(location.search).get("watch") === "1";
+document.documentElement.dataset.watch = String(watchMode);
 let db;
 let saved;
 let view = "home";
@@ -35,6 +41,8 @@ let reloadRequested = false;
 let actionMessageTimer;
 let saveQueue = Promise.resolve();
 let failedChanges = [];
+let offlineStatus = "preparing";
+let removePausedId;
 
 function field(label, control) {
   return h("label", { className: "field" }, h("span", {}, label), control);
@@ -52,6 +60,8 @@ function localDate(date = new Date()) {
 function go(next, { preserveScroll = false } = {}) {
   if (next !== "detail") completedSession = null;
   if (next !== "settings") { backupCandidate = null; resetStep = 0; }
+  if (next !== "home") removePausedId = null;
+  if (view === "programs" && next !== "programs") closePrograms();
   view = next;
   show();
   if (!preserveScroll) window.scrollTo(0, 0);
@@ -75,6 +85,31 @@ function setStatus(message, failed = false) {
   saveState.replaceChildren(message);
 }
 
+function updateOfflineStatus() {
+  offlineState.textContent = {
+    preparing: t("Preparing offline", "正在准备离线功能"),
+    ready: t("Ready offline", "可离线使用"),
+    unavailable: t("Offline setup unavailable", "无法启用离线功能")
+  }[offlineStatus];
+}
+
+function applyLanguage(preference) {
+  const language = preference ?? editionLanguage();
+  document.documentElement.lang = language;
+  document.title = t("Tracker", "训练记录");
+  document.querySelector("#brand-name").textContent = document.title;
+  document.querySelector(".wordmark").setAttribute("aria-label", t("Tracker home", "训练记录首页"));
+  nav.setAttribute("aria-label", t("Main", "主导航"));
+  updateNotice.setAttribute("aria-label", t("Tracker update", "应用更新"));
+  updateOfflineStatus();
+}
+
+function languageSetting() {
+  const control = selectSetting(activeLanguage(), [["en", "English"], ["zh-CN", "简体中文"]],
+    value => save(next => { next.settings.language = value; }));
+  return field(t("Language", "语言"), control);
+}
+
 function announce(message) {
   clearTimeout(actionMessageTimer);
   actionStatus.hidden = false;
@@ -85,6 +120,12 @@ function announce(message) {
 function displayError(error, chineseFallback) {
   const detail = term(error.message);
   return isChinese() && detail === error.message && !/\p{Script=Han}/u.test(detail) ? chineseFallback : detail;
+}
+
+function downloadFile(blob, name) {
+  const url = URL.createObjectURL(blob);
+  h("a", { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function save(change, { refresh = true, after } = {}) {
@@ -117,6 +158,7 @@ function save(change, { refresh = true, after } = {}) {
       }));
       return;
     }
+    if (activeLanguage() !== (saved.state.settings.language ?? editionLanguage())) applyLanguage(saved.state.settings.language);
     setStatus(t("Saved on device", "已保存到此设备"));
     after?.();
     if (refresh) show();
@@ -149,10 +191,16 @@ function painReports(state) {
 }
 
 function home(state) {
-  const last = state.sessions.reduce((latest, item) =>
+  const program = selectedProgram(state);
+  const custom = program.id !== DEFAULT_PROGRAM_ID;
+  const profile = getProgramSettings(state, program.id);
+  const programDays = custom
+    ? days.map(([day]) => [day, program.days[day].exercises.length]).filter(([day, count]) => count || program.days[day].run)
+    : days;
+  const last = state.sessions.filter(item => (item.snapshot.program?.id ?? DEFAULT_PROGRAM_ID) === program.id).reduce((latest, item) =>
     !latest || item.trainingDate > latest.trainingDate ||
       (item.trainingDate === latest.trainingDate && item.number > latest.number) ? item : latest, null);
-  const recommended = days[(days.findIndex(([day]) => day === last?.day) + 1) % days.length][0];
+  const recommended = programDays[(programDays.findIndex(([day]) => day === last?.day) + 1) % programDays.length]?.[0];
   const openDraft = update => {
     const activeId = state.draft?.id;
     primeTimerAudio();
@@ -173,44 +221,59 @@ function home(state) {
   const schedule = trainingSchedule(state);
   const pending = listSuggestions(state).filter(item => item.status === "pending").length;
   const chosen = state.draft?.day ?? recommended;
-  const entries = h("div", { className: "stack" }, days.map(([day, count]) => h("button", {
+  const entries = h("div", { className: "stack" }, programDays.map(([day, count]) => h("button", {
     className: "day-card", type: "button", "aria-label": state.draft
       ? t(`Pause and start ${day}`, `暂停当前训练并开始${term(day)}日`) : t(`Start ${day}`, `开始${term(day)}日`),
     onClick: () => nextDay(day)
   }, h("strong", {}, term(day)), h("span", {}, day === recommended ? t("Suggested", "建议") : t("Start", "开始")),
-  h("small", {}, t(`Run + ${day === "Pull" && state.settings.pullUpPhase > 1 ? count + 1 : count} exercises`,
-    `跑步 + ${day === "Pull" && state.settings.pullUpPhase > 1 ? count + 1 : count} 个动作`)))));
+  watchMode ? null : h("small", {}, [
+    !custom || program.days[day].run ? t("Run", "跑步") : null,
+    count ? t(`${day === "Pull" && !custom && profile.pullUpPhase > 1 ? count + 1 : count} exercises`,
+      `${day === "Pull" && !custom && profile.pullUpPhase > 1 ? count + 1 : count} 个动作`) : null
+  ].filter(Boolean).join(" + ")))));
   const paused = [...(state.pausedDrafts ?? [])].sort((a, b) => b.number - a.number);
+  const programName = custom ? program.name : t("Original Push / Pull / Legs", "原始推 / 拉 / 腿计划");
+  const openPrograms = button(t("Programs", "训练计划"), () => go("programs"));
   return h("div", {}, h("h1", {}, t("Workout", "训练")),
-    h("section", { className: "hero card" },
+    h("div", { className: "program-choice" }, h("span", {}, programName), openPrograms),
+    chosen ? h("section", { className: "hero card" },
       h("div", { className: "meta-row" }, h("span", { className: "eyebrow" }, state.draft ? t("In progress", "进行中") : t("Next suggested", "建议下次训练")),
         h("span", { className: "muted" }, t(`Training week ${schedule.week}`, `训练第 ${schedule.week} 周`))),
       h("h2", { className: "hero-day" }, term(chosen)),
       state.draft ? h("p", {}, t(`Session #${state.draft.number} · ${state.draft.trainingDate}`,
         `第 ${state.draft.number} 次训练 · ${state.draft.trainingDate}`)) : null,
-      state.draft ? button(t("Resume workout", "继续训练"), () => { primeTimerAudio(); go("workout"); }, "primary") : null),
-    schedule.testWeek ? h("section", { className: "banner", "aria-label": t("Test week", "测试周") },
-      h("strong", {}, t("Test week", "测试周")), h("p", {}, schedule.testDue ? t("The first workout this week starts with a 1000 m test.", "本周第一次训练以 1000 米跑测试开始。") :
+      state.draft ? button(t("Resume workout", "继续训练"), () => { primeTimerAudio(); go("workout"); }, "primary") : null) : null,
+    !watchMode && schedule.testWeek ? h("section", { className: "banner", "aria-label": t("Test week", "测试周") },
+      h("strong", {}, t("Test week", "测试周")), h("p", {}, schedule.testDue ? t("The first run this week is a 1000 m test.", "本周第一次跑步是 1000 米测试。") :
         t("The 1000 m test has a session this week. Additional workouts use your regular intervals.", "本周已有训练安排了 1000 米跑测试。其他训练照常进行间歇跑。"))) : null,
     h("section", { className: "workout-choice", "aria-label": t("Choose a workout", "选择训练") },
       h("h2", {}, state.draft ? t("Start another workout", "开始另一项训练") : t("Choose today’s workout", "选择今天的训练")),
-      h("p", { className: "muted" }, state.draft ?
+      watchMode ? null : h("p", { className: "muted" }, state.draft ?
         t("Choose any day. Your current workout will be saved here as paused.", "可任选一项。当前训练将保存为暂停状态。") :
         t("Choose any day, including one you’ve already trained this week.", "可任选一项，也可以重复本周已经做过的训练。")),
-      entries),
+      programDays.length ? entries : h("p", {}, t("Add exercises to a day in Programs to start a workout.", "请先在「训练计划」中给某天添加动作。"))),
     paused.length ? h("section", { className: "workout-choice" }, h("h2", {}, t("Paused workouts", "暂停的训练")),
-      h("div", { className: "stack" }, paused.map(draft => h("button", {
-        type: "button", className: "day-card", onClick: () => resume(draft.id),
-        "aria-label": t(`Resume ${draft.day} session ${draft.number}`, `继续${term(draft.day)}日 · 第 ${draft.number} 次训练`)
-      }, h("strong", {}, term(draft.day)), h("span", {}, t("Resume", "继续")),
-      h("small", {}, `#${draft.number} · ${draft.trainingDate}`))))) : null,
-    painReports(state),
-    h("div", { className: "buttons" }, button(t(`Suggestions · ${pending} pending`, `建议 · ${pending} 条待处理`), () => go("suggestions"), "full")));
+      h("div", { className: "stack" }, paused.map(draft => h("div", { className: "paused-workout" }, h("button", {
+          type: "button", className: "day-card", onClick: () => resume(draft.id),
+          "aria-label": t(`Resume ${draft.day} session ${draft.number}`, `继续${term(draft.day)}日 · 第 ${draft.number} 次训练`)
+        }, h("strong", {}, term(draft.day)), h("span", {}, t("Resume", "继续")),
+        h("small", {}, [draft.snapshot.program?.name, `#${draft.number} · ${draft.trainingDate}`].filter(Boolean).join(" · "))),
+        removePausedId === draft.id ? h("div", { className: "paused-confirm" },
+          h("p", {}, t("Discard this paused workout and its logged sets?", "要丢弃这次暂停的训练及已记录的组吗？")),
+          h("div", { className: "buttons" },
+            button(t("Keep workout", "保留训练"), () => { removePausedId = null; show(); }),
+            button(t("Discard paused workout", "丢弃暂停的训练"), () => save(next => removePausedSession(next, draft.id),
+              { after: () => { removePausedId = null; announce(t("Paused workout discarded", "已丢弃暂停的训练")); } }), "danger")))
+          : button(t("Remove", "移除"), () => { removePausedId = draft.id; show(); },
+            "paused-remove"))))) : null,
+    watchMode ? null : painReports(state),
+    watchMode ? button(t("Settings", "设置"), () => go("settings"), "full")
+      : h("div", { className: "buttons" }, button(t(`Suggestions · ${pending} pending`, `建议 · ${pending} 条待处理`), () => go("suggestions"), "full")));
 }
 
-const intro = [
+const intro = () => [
   [t("Your workout, set by set", "逐组记录你的训练"), t("Tracker records Push, Pull and Legs, including the run. Your workouts stay on this device.", "记录推、拉、腿训练和跑步。训练数据保存在此设备上。")],
-  [t("Log in one tap", "一键记录"), t("Tap Done as planned when the target matches. Enter any changes, and mark skipped work explicitly.", "按计划完成时，点「按计划完成」即可。实际结果有变化就填写，跳过的项目也可单独标记。")],
+  [t("Log as you train", "边练边记"), t("Enter the weight and reps you used for each set. Tap Done as planned for intervals or exercises that offer it.", "每组填写实际重量和次数。间歇跑或有此选项的动作可点「按计划完成」。")],
   [t("Start with an optional test", "可选：先做一次测试"), t("A 1000 m test can suggest a run speed. You can enter baseline results later in Settings.", "1000 米跑测试可以帮你设定起始跑速，也可以稍后在「设置」里补录。")]
 ];
 
@@ -220,10 +283,14 @@ function finishSetup() {
 }
 
 function onboarding() {
-  const [title, body] = intro[onboardingStep];
+  if (watchMode) return h("section", {},
+    h("h1", {}, t("Watch mode", "手表模式")),
+    languageSetting(),
+    button(t("Open Tracker", "开始使用"), finishSetup, "primary full"));
+  const [title, body] = intro()[onboardingStep];
   return h("section", { className: "onboarding" },
     h("span", { className: "eyebrow" }, t(`Getting started · ${onboardingStep + 1} of 3`, `使用入门 · ${onboardingStep + 1}/3`)),
-    h("h1", {}, title), h("p", { className: "card hero" }, body),
+    h("h1", {}, title), h("p", { className: "card hero" }, body), languageSetting(),
     h("div", { className: "buttons" }, onboardingStep > 0 ? button(t("Back", "返回"), () => { onboardingStep--; go("onboarding"); }) : null,
       button(onboardingStep === 2 ? t("Set starting values", "设置起始目标") : t("Continue", "继续"), () => {
         if (onboardingStep === 2) go("setup");
@@ -356,7 +423,8 @@ function historyList(state) {
     ordered.length ? h("div", { className: "stack" }, ordered.map(session => h("button", {
       type: "button", className: "day-card", onClick: () => { openSessionId = session.id; go("detail"); }
     }, h("strong", {}, term(session.day)), h("span", {}, `#${session.number}`),
-    h("small", {}, session.trainingDate)))) : h("p", { className: "muted" }, t("Finished workouts appear here.", "完成的训练会显示在这里。")));
+    h("small", {}, [session.snapshot.program?.name, session.trainingDate].filter(Boolean).join(" · ")))))
+      : h("p", { className: "muted" }, t("Finished workouts appear here.", "完成的训练会显示在这里。")));
 }
 
 function showHistoryText(markdown, session) {
@@ -409,11 +477,21 @@ function historyDetail(state) {
       announce(t("Select and copy the workout text.", "请选择并复制训练记录文本。"));
     }
   };
+  const doTransfer = async () => {
+    const file = new File([encodeWorkoutTransfer(session)], `tracker-workout-${session.trainingDate}-${session.number}.json`,
+      { type: "application/json" });
+    if (navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); return; }
+      catch (error) { if (error.name === "AbortError") return; }
+    }
+    downloadFile(file, file.name);
+  };
   return h("div", {}, button(t("All workouts", "所有训练"), () => go("history")),
     completedSession === session.id ? h("section", { className: "card hero completion" },
       h("span", { className: "completion-icon", "aria-hidden": "true" }, "✓"),
       h("div", {}, h("h2", {}, t("Workout saved", "训练已保存")), h("p", {}, t("Ready to copy or share.", "现在可以复制或分享。")))) : null,
     h("h1", {}, term(session.day)),
+    session.snapshot.program ? h("p", {}, session.snapshot.program.name) : null,
     h("p", { className: "muted" }, t(`${session.trainingDate} · Session #${session.number} · Plan ${session.planVersion}`,
       `${session.trainingDate} · 第 ${session.number} 次训练 · 计划版本 ${session.planVersion}`)),
     h("div", { className: "buttons" }, button(t("Copy for Claude", "复制给 Claude"), doCopy, "primary"),
@@ -422,7 +500,8 @@ function historyDetail(state) {
         if (!navigator.share) { showText(text); return; }
         try { await navigator.share({ text }); }
         catch (error) { if (error.name !== "AbortError") showText(text); }
-      }), button(t("Edit workout", "编辑训练记录"), () => go("edit"))),
+      }), button(t("Edit workout", "编辑训练记录"), () => go("edit")),
+      button(t("Send workout file", "发送单次训练文件"), doTransfer)),
     fallback, showHistoryText(formatHistory(session), session));
 }
 
@@ -449,7 +528,12 @@ function selectSetting(value, options, onChange) {
 }
 
 function targetCards(state) {
-  return state.settings.variables.map(variable => {
+  const program = selectedProgram(state);
+  const programId = program.id;
+  const slots = Object.values(program.days);
+  const targetIds = new Set(slots.flatMap(day => day.exercises.map(item => item.catalogId)));
+  if (slots.some(day => day.run)) targetIds.add("run-speed");
+  return getProgramSettings(state, programId).variables.filter(item => program.builtIn || targetIds.has(item.id)).map(variable => {
     const target = h("input", { type: "text", inputMode: "decimal", value: variable.value ?? "",
       placeholder: t("Not set", "未设置"), onChange: event => {
         const raw = event.target.value;
@@ -459,13 +543,13 @@ function targetCards(state) {
           setStatus(t("Enter a value in the displayed unit.", "请按显示的单位输入数值。"), true);
           return;
         }
-        save(next => setVariable(next, variable.id, { value }), { refresh: false });
+        save(next => setVariable(next, variable.id, { value }, new Date(), programId), { refresh: false });
       } });
     const step = h("input", { type: "text", inputMode: "decimal", value: variable.step ?? "", onChange: event => {
       const raw = event.target.value;
       const value = numericText(raw);
       if (raw.trim() && !(value > 0)) { event.target.value = variable.step ?? ""; return; }
-      save(next => setVariable(next, variable.id, { step: value }), { refresh: false });
+      save(next => setVariable(next, variable.id, { step: value }, new Date(), programId), { refresh: false });
     } });
     const equipment = variable.unit === "kg" || variable.unit === "cm";
     const availableKey = variable.unit === "cm" ? "availableCm" : "availableKg";
@@ -485,7 +569,7 @@ function targetCards(state) {
               setStatus(t("Enter available settings separated by commas.", "请用逗号分隔可用档位。"), true);
               return;
             }
-            save(next => setVariable(next, variable.id, { [availableKey]: [...new Set(values)] }), { refresh: false });
+            save(next => setVariable(next, variable.id, { [availableKey]: [...new Set(values)] }, new Date(), programId), { refresh: false });
           }
         }))) : null);
   });
@@ -493,8 +577,9 @@ function targetCards(state) {
 
 function suggestionsInbox(state) {
   const suggestions = listSuggestions(state);
+  const profile = getProgramSettings(state);
   function describe(item) {
-    const variable = state.settings.variables.find(v => v.id === item.variableId);
+    const variable = profile.variables.find(v => v.id === item.variableId);
     return `${variable ? term(variable.name) : t("Pull-up phase", "引体向上阶段")} · ${item.from ?? t("Not set", "未设置")} → ${item.to}${item.unit ? " " + term(item.unit) : ""}`;
   }
   const nextDay = item => item.variableId === "run-speed" ? t("Next workout", "下次训练")
@@ -518,22 +603,32 @@ function suggestionsInbox(state) {
 }
 
 function settings(state) {
+  const program = selectedProgram(state);
+  const layoutHref = watchMode ? "./" : "./?watch=1";
   const selectVariant = (key, options) => selectSetting(state.settings.variants[key], options,
     value => save(next => { next.settings.variants[key] = value; }, { refresh: false }));
   return h("div", {}, h("h1", {}, t("Plan & settings", "计划与设置")),
     h("section", { className: "card" }, h("h2", {}, t("Preferences", "偏好设置")),
+      languageSetting(),
       field(t("Theme", "外观"), selectSetting(state.settings.theme ?? "dark", [["dark", t("Dark", "深色")], ["light", t("Light", "浅色")]],
         value => save(next => { next.settings.theme = value; }, { refresh: false, after: () => applyTheme(value) }))),
       field(t("Default unit for manual lift entries", "手动记录重量时的默认单位"), selectSetting(state.settings.loadUnit ?? "kg",
         [["kg", t("Kilograms (kg)", "公斤（kg）")], ["lb", t("Pounds (lb)", "磅（lb）")]],
         value => save(next => { next.settings.loadUnit = value; }, { refresh: false }))),
       h("p", { className: "muted" }, t("Plan targets use metric units. A change to this preference applies to new manual entries.", "计划目标使用公制单位。这个设置只影响新填的手动记录。"))),
-    h("section", { className: "card" }, h("h2", {}, t("Exercise variants", "动作变式")),
+    h("section", { className: "card" }, h("h2", {}, t("Programs", "训练计划")),
+      h("p", {}, program.builtIn ? t("Original Push / Pull / Legs", "原始推 / 拉 / 腿计划") : program.name),
+      button(t("Manage programs", "管理训练计划"), () => go("programs"), "full")),
+    h("section", { className: "card" }, h("h2", {}, t("Watch mode", "手表模式")),
+      h("p", { className: "muted" }, t("Use a compatible watch browser to log one set at a time. To bring a finished workout over, send its file from History and add it on this device.",
+        "在兼容的手表浏览器中逐组记录。若要转移已完成的训练，请从「历史」发送单次训练文件，再在此设备上添加。")),
+      h("a", { href: layoutHref }, watchMode ? t("Open phone layout", "打开手机版") : t("Open watch layout", "打开手表版"))),
+    program.builtIn ? h("section", { className: "card" }, h("h2", {}, t("Exercise variants", "动作变式")),
       field(t("Push press", "推日的卧推方式"), selectVariant("chest", [["flat-bench", "Flat bench"], ["chest-press", "Machine chest press"]])),
-      field(t("Legs squat", "腿日的深蹲方式"), selectVariant("squat", [["back-squat", "Back squat"], ["goblet-squat", "Goblet squat"]]))),
+      field(t("Legs squat", "腿日的深蹲方式"), selectVariant("squat", [["back-squat", "Back squat"], ["goblet-squat", "Goblet squat"]]))): null,
     h("section", {}, h("h2", {}, t("Starting values", "起始目标")), h("p", { className: "muted" }, t("Targets apply to workouts started after saving.", "目标只适用于保存后开始的训练。")),
       targetCards(state)),
-    testPanel(state), backupPanel());
+    transferPanel(), testPanel(state), backupPanel());
 }
 
 function startingSetup(state) {
@@ -545,6 +640,9 @@ function startingSetup(state) {
 }
 
 function testPanel(state) {
+  const program = selectedProgram(state);
+  const hasRun = Object.values(program.days).some(day => day.run);
+  const speedSetting = variables => variables.find(item => item.id === "run-speed");
   const duration = h("input", { type: "number", min: ".1", step: "any", inputMode: "decimal", required: true });
   const date = h("input", { type: "date", value: localDate(), max: localDate(), required: true });
   const venue = h("select", {}, h("option", { value: "treadmill" }, t("Treadmill at 1% incline", "跑步机（坡度 1%）")),
@@ -560,7 +658,7 @@ function testPanel(state) {
     save(next => { next.settings.selectedScoreStandard = value; }, { refresh: false });
   } }, h("option", { value: "" }, t("None", "不选")), h("option", { value: SCORE_STANDARD }, term(SCORE_STANDARD)));
   scoreStandard.value = state.settings.selectedScoreStandard ?? "";
-  const canSet = state.settings.variables.find(v => v.id === "run-speed").value === null;
+  const canSet = hasRun && speedSetting(getProgramSettings(state, program.id).variables)?.value === null;
   return h("section", { className: "card" }, h("h2", {}, t("Fitness tests", "体能测试")),
     field(t("Optional score standard", "参考评分标准（可选）"), scoreStandard),
     button(t("View the men’s reference standards", "查看男生参考评分标准"), () => go("info")),
@@ -577,8 +675,8 @@ function testPanel(state) {
         const accept = starting.checked;
         save(next => {
           recordBaselineTest(next, test);
-          if (accept && next.settings.variables.find(v => v.id === "run-speed").value === null) {
-            setVariable(next, "run-speed", { value: target });
+          if (accept && speedSetting(getProgramSettings(next, program.id).variables)?.value === null) {
+            setVariable(next, "run-speed", { value: target }, new Date(), program.id);
           }
         });
       } },
@@ -623,11 +721,10 @@ function backupPanel() {
     await saveQueue;
     if (failedChanges.length) { notice.textContent = t("Resolve the pending save before backing up.", "请先解决当前的保存问题，再备份。"); return; }
     const content = encodeBackup(saved.state);
-    const objectUrl = URL.createObjectURL(new Blob([content], { type: "application/json" }));
-    h("a", { href: objectUrl, download: t(`workouts-${localDate()}.json`, `训练记录-${localDate()}.json`) }).click();
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    downloadFile(new Blob([content], { type: "application/json" }),
+      t(`workouts-${localDate()}.json`, `训练记录-${localDate()}.json`));
   });
-  const picker = h("input", { type: "file", accept: ".json,application/json",
+  const picker = h("input", { id: "backup-file", type: "file", accept: ".json,application/json",
     onChange: async event => {
       const file = event.target.files[0];
       if (!file) return;
@@ -649,7 +746,7 @@ function backupPanel() {
   return h("section", { className: "card" }, h("h2", {}, t("Backup", "备份")), download, field(t("Choose JSON backup", "选择 JSON 备份文件"), picker), notice,
     backup ? h("div", {},
       h("p", {}, t(`Backup preview · ${backup.sessions.length} finished, ${backup.draft ? 1 : 0} in progress, and ${backup.pausedDrafts?.length ?? 0} paused. Restoring replaces workouts and settings on this device.`,
-        `备份预览 · 已完成 ${backup.sessions.length} 次、进行中 ${backup.draft ? 1 : 0} 次、已暂停 ${backup.pausedDrafts?.length ?? 0} 次。恢复将替换此设备上中文版的训练和设置。`)),
+        `备份预览 · 已完成 ${backup.sessions.length} 次、进行中 ${backup.draft ? 1 : 0} 次、已暂停 ${backup.pausedDrafts?.length ?? 0} 次。恢复将替换此设备上的训练和设置。`)),
       h("div", { className: "buttons" }, button(t("Cancel restore", "取消恢复"), () => { backupCandidate = null; show(); }),
         button(t("Replace with this backup", "用此备份恢复"), () => {
           if (backupCandidate !== backup) return;
@@ -661,7 +758,7 @@ function backupPanel() {
     h("section", { className: "card" }, h("h3", {}, t("Reset device data", "重置设备数据")),
       resetStep === 0 ? button(t("Reset all data", "重置所有数据"), () => { resetStep = 1; show(); }, "danger") : [
         h("p", { className: "warning" }, resetStep === 1
-          ? t("Reset clears every workout, draft, suggestion and setting on this device. Download a backup first.", "重置会清除此设备上中文版的训练、草稿、建议和设置。请先下载备份。")
+          ? t("Reset clears every workout, draft, suggestion and setting on this device. Download a backup first.", "重置会清除此设备上的训练、草稿、建议和设置。请先下载备份。")
           : t("Confirm permanent deletion on this device.", "请确认要永久清除此设备上的数据。")),
         h("div", { className: "buttons" },
           button(t("Cancel reset", "取消重置"), () => { resetStep = 0; show(); }),
@@ -670,8 +767,37 @@ function backupPanel() {
       ]));
 }
 
+function transferPanel() {
+  const file = h("input", { id: "workout-transfer-file", type: "file", accept: ".json,application/json", required: true });
+  const notice = h("p", { className: "hint", role: "status" });
+  return h("details", { className: "card" },
+    h("summary", {}, t("Add a workout from another device", "添加其他设备的训练")),
+    h("p", { className: "muted" }, t("Add a finished workout file to History. For a custom program, set up the watch using a backup from this device first.",
+      "可将已完成的训练文件添加到「历史」。如果使用自定义计划，请先将此设备的备份恢复到手表上。")),
+    h("form", { onSubmit: async event => {
+      event.preventDefault();
+      const selected = file.files[0];
+      if (!selected) return;
+      let json;
+      try { json = await selected.text(); }
+      catch {
+        notice.textContent = t("Could not read the workout file.", "无法读取训练文件。");
+        return;
+      }
+      let imported;
+      save(state => { imported = importWorkoutTransfer(state, json); }, { refresh: false, after: () => {
+        if (imported) { openSessionId = imported.id; go("detail"); announce(t("Workout added", "已添加训练")); }
+        else notice.textContent = t("This workout is already on this device.", "此设备上已存在这次训练。");
+      } });
+    } },
+    field(t("Choose a workout file", "选择单次训练文件"), file),
+    h("button", { type: "submit" }, t("Add workout", "添加训练")),
+    notice));
+}
+
 function show() {
   const state = saved.state;
+  applyLanguage(state.settings.language);
   applyTheme(state.settings.theme);
   if (!state.draft) stopWatchingTimer();
   else if (view !== "workout") watchTimer(state.draft.timer, () => {});
@@ -679,8 +805,9 @@ function show() {
   const pages = {
     home, history: historyList, detail: historyDetail, edit: historyEditor, settings, review,
     progress: renderProgress, info: renderInformation, suggestions: suggestionsInbox, onboarding, setup: startingSetup,
+    programs: () => renderPrograms(state, { save, refresh: show, back: () => go("home") }),
     workout: () => renderLogger(state.draft, {
-      update: changeDraft, finish: () => go("review"), preferredLoadUnit: state.settings.loadUnit ?? "kg"
+      update: changeDraft, finish: () => go("review"), preferredLoadUnit: state.settings.loadUnit ?? "kg", compact: watchMode
     })
   };
   main.replaceChildren(pages[view](state));
@@ -688,7 +815,7 @@ function show() {
   nav.replaceChildren(...[
     ["home", t("Home", "首页"), "⌂"], ["workout", t("Workout", "训练"), "▶"], ["history", t("History", "历史"), "≡"],
     ["progress", t("Progress", "进度"), "↗"], ["info", t("Info", "参考"), "ⓘ"], ["settings", t("Settings", "设置"), "⚙"]
-  ].filter(([page]) => page !== "workout" || state.draft).map(([page, label, icon]) => h("button", {
+  ].filter(([page]) => (!watchMode || ["home", "workout", "history"].includes(page)) && (page !== "workout" || state.draft)).map(([page, label, icon]) => h("button", {
     type: "button", "aria-current": view === page ||
       (page === "history" && ["detail", "edit"].includes(view)) || (page === "workout" && view === "review") ? "page" : null,
     onClick: () => { if (page === "workout") primeTimerAudio(); go(page); }
@@ -697,7 +824,7 @@ function show() {
 }
 
 function renderUpdate() {
-  updateNotice.hidden = !waitingWorker || !saved || !!saved.state.draft || ["onboarding", "setup", "edit"].includes(view);
+  updateNotice.hidden = !waitingWorker || !saved || !!saved.state.draft || ["onboarding", "setup", "edit", "programs"].includes(view);
   if (updateNotice.hidden) return;
   updateNotice.replaceChildren(h("div", { className: "banner" },
     h("p", { role: "status" }, t("New version available", "发现新版本")),
@@ -731,10 +858,11 @@ async function prepareOffline() {
       if (reloadRequested) location.reload();
     });
     await navigator.serviceWorker.ready;
-    offlineState.textContent = t("Ready offline", "可离线使用");
+    offlineStatus = "ready";
   } catch {
-    offlineState.textContent = t("Offline setup unavailable", "无法启用离线功能");
+    offlineStatus = "unavailable";
   }
+  updateOfflineStatus();
 }
 
 try {
@@ -754,6 +882,7 @@ try {
     event.preventDefault();
     go(["onboarding", "setup"].includes(view) ? "onboarding" : "home");
   });
+  applyLanguage(saved.state.settings.language);
   setStatus(t("Saved on device", "已保存到此设备"));
   show();
   const evaluated = structuredClone(saved.state);
