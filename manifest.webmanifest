@@ -2,7 +2,7 @@
   "id": "./",
   "name": "训练记录",
   "short_name": "训练记录",
-  "description": "离线记录推、拉、腿训练。",
+  "description": "离线制定并记录力量、有氧训练和体能测试。",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

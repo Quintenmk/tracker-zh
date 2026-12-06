@@ -1,4 +1,4 @@
-const RELEASE = "1ca7a5a8f05b0677";
+const RELEASE = "5147eeb50f2facc1";
 const PREFIX = `tracker:${self.registration.scope}:`;
 const CACHE = `${PREFIX}${RELEASE}`;
 const APP_SHELL = [
@@ -8,7 +8,7 @@ const APP_SHELL = [
   "./icons/splash-1179x2556.png", "./icons/splash-1290x2796.png", "./icons/splash-1320x2868.png",
   "./src/app.js", "./src/db.js", "./src/dom.js", "./src/model.js",
   "./src/logger.js", "./src/format.js", "./src/timer.js", "./src/progress.js", "./src/records.js", "./src/history.js", "./src/info.js",
-  "./src/i18n.js", "./src/terms.js", "./src/exercise-zh.js", "./src/programs.js", "./src/program-ui.js"
+  "./src/i18n.js", "./src/terms.js", "./src/exercise-zh.js", "./src/programs.js", "./src/workouts.js", "./src/workout-ui.js"
 ];
 
 self.addEventListener("install", event => {
